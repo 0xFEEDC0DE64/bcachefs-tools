@@ -336,6 +336,7 @@ struct Copygc<'f, 'w> {
     in_flight: Fifo<Pin<KBox<InFlight<'f>>>>,
     /// This pass was triggered: every device is in it, and stays in it
     forced:    bool,
+    prefer_device: bool,
 }
 
 impl<'f, 'w> Copygc<'f, 'w> {
@@ -547,6 +548,7 @@ impl<'f, 'w> Copygc<'f, 'w> {
         Ok((s.v().fragmentation_lru_pos() == lru.time).then_some(s))
     }
 
+    #[inline(never)]
     fn get_stripe_buckets(&self, batch: &mut Batch<'f>) -> Result<(), BchError> {
         let trans = self.trans();
         let lru = stripe_lru();
@@ -632,7 +634,7 @@ impl<'f, 'w> Copygc<'f, 'w> {
     /// This pass's buckets, into @batch. Not inlined: its iterators aren't
     /// needed in the frame the evacuations run under.
     #[inline(never)]
-    fn pick(&self, batch: &mut Batch<'f>, devs: &mut Vec<CopygcDev>) -> Result<(), BchError> {
+    fn pick(&self, batch: &mut Batch<'f>, devs: &mut Vec<CopygcDev>) -> Result<bool, BchError> {
         let fs = self.fs;
 
         match self.trans().write_buffer_tryflush() {
@@ -644,25 +646,20 @@ impl<'f, 'w> Copygc<'f, 'w> {
             Ok(()) => {}
         }
 
-        if self.should_do_ec(devs) {
-            self.get_stripe_buckets(batch)
-        } else {
-            self.get_buckets(batch, devs)
+        let do_ec = self.should_do_ec(devs);
+        if !do_ec || self.prefer_device {
+            self.get_buckets(batch, devs)?;
         }
+        Ok(do_ec)
     }
 
-    fn pick_and_evacuate(&mut self, batch: &mut Batch<'f>, picked: &mut usize, devs: &mut Vec<CopygcDev>)
-        -> Result<(), BchError>
-    {
+    fn evacuate_batch(&mut self, batch: &mut Batch<'f>) -> Result<(), BchError> {
         let data_opts = DataUpdateOpts {
             type_:        DataUpdateType::copygc,
             commit_opts:  CommitOpts::new().watermark(Watermark::copygc),
             ..::pin_init::zeroed()
         };
 
-        self.pick(batch, devs)?;
-
-        *picked = batch.len();
         self.in_flight.reserve(batch.len())?;
         // popped from the end: in the order picked
         batch.reverse();
@@ -678,6 +675,29 @@ impl<'f, 'w> Copygc<'f, 'w> {
             }
             let b = self.in_flight.peek_back().expect("just pushed");
             self.ctxt.evacuate_bucket(&b.moves, *b.key(), data_opts)?;
+        }
+        Ok(())
+    }
+
+    fn pick_and_evacuate(&mut self, batch: &mut Batch<'f>, picked: &mut usize, devs: &mut Vec<CopygcDev>)
+        -> Result<(), BchError>
+    {
+        let seen = self.ctxt.stats().sectors_seen();
+        let do_ec = self.pick(batch, devs)?;
+        *picked = batch.len();
+        self.evacuate_batch(batch)?;
+
+        // Selected buckets can evacuate without processing any extents.
+        // Try stripes before the no-work backoff, but don't retry either picker.
+        if do_ec && self.ctxt.stats().sectors_seen() == seen &&
+            !self.me.should_stop() && !kthread::freezing() {
+            self.get_stripe_buckets(batch)?;
+            *picked += batch.len();
+            self.evacuate_batch(batch)?;
+        }
+        // Global stripe cleanup must not indefinitely starve a pressured device.
+        if do_ec && !devs.is_empty() {
+            self.prefer_device = !self.prefer_device;
         }
         Ok(())
     }
@@ -762,7 +782,7 @@ fn thread(fs: &Fs, me: &Daemon) -> Result<(), BchError> {
     stats.reset();
     let ctxt = fs.log().err_msg(MovingCtxt::new(fs, &stats, WritePointSpecifier::COPYGC, false, Some(me)),
                                 message!("allocating copygc's moving context"))?;
-    let mut cg = Copygc { fs, me, ctxt, set, in_flight: Fifo::new(), forced: false };
+    let mut cg = Copygc { fs, me, ctxt, set, in_flight: Fifo::new(), forced: false, prefer_device: true };
     let clock = &fs.io_clock[WRITE];
     let mut ret = Ok(());
 
