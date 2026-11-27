@@ -3,6 +3,7 @@
 //! seen, or rejected - and btree_ptr(_v2)'s own on top of them.
 
 use super::*;
+use crate::init::dev::DevsMask;
 use crate::init::{passes::RecoveryPass, error::BkeyValidate};
 use crate::{bkey_fsck_err, bkey_fsck_err_on};
 use crate::data::reconcile::trigger::{extent_rebalance_v1_to_text, extent_reconcile_to_text,
@@ -17,17 +18,15 @@ use crate::format::{Btree, MetadataVersion, BKEY_PTRS_MAX,
 
 /// A pointer, against the rest of the key and its device: extent_ptr_validate().
 /// One to a device that isn't there passes - check_fix_ptrs() repairs it.
-fn extent_ptr_validate(v: &BkeyValidate<'_, '_, Ptrs<Unvalidated>>, ptr: &ExtentPtr,
+fn extent_ptr_validate(v: &BkeyValidate<'_, '_, Ptrs<Unvalidated>>, duplicate_devs: &DevsMask,
+                       ptr: &ExtentPtr,
                        size_ondisk: u32) -> Result<(), BchError> {
     if u32::from(ptr.dev()) == MEMBER_INVALID {
         return Ok(());
     }
 
-    for ptr2 in v.k.ptrs(v.fs) {
-        bkey_fsck_err_on!(v, !core::ptr::eq(ptr, ptr2) && ptr.dev() == ptr2.dev(),
-                          ptr_to_duplicate_device,
-                          "multiple pointers to same device ({})", ptr.dev())?;
-    }
+    bkey_fsck_err_on!(v, duplicate_devs[usize::from(ptr.dev())], ptr_to_duplicate_device,
+                      "multiple pointers to same device ({})", ptr.dev())?;
 
     let dev = {
         let rcu = read_lock();
@@ -65,6 +64,16 @@ pub fn bkey_ptrs_validate(v: &BkeyValidate<'_, '_, Ptrs<Unvalidated>>)
     let is_btree_ptr = k.is::<BtreePtrs>();
     let es = k.entries();
 
+    // Find duplicates up front so the first pointer to a duplicated device
+    // still reports the error before any later entry's validation.
+    let mut seen_devs = DevsMask::default();
+    let mut duplicate_devs = DevsMask::default();
+    for ptr in k.ptrs(fs) {
+        if u32::from(ptr.dev()) != MEMBER_INVALID && seen_devs.replace(ptr.dev().into(), true) {
+            duplicate_devs.set(ptr.dev().into(), true);
+        }
+    }
+
     // btree_sectors(): a node's on-disk size, where a pointer has no crc
     let mut size_ondisk = if is_btree_ptr { fs.opts().btree_node_size.get() >> 9 } else { k.k.size };
     let mut nonce = None;
@@ -82,7 +91,7 @@ pub fn bkey_ptrs_validate(v: &BkeyValidate<'_, '_, Ptrs<Unvalidated>>)
 
         match e {
             ExtentEntry::ptr(ptr) => {
-                extent_ptr_validate(v, ptr, size_ondisk)?;
+                extent_ptr_validate(v, &duplicate_devs, ptr, size_ondisk)?;
 
                 bkey_fsck_err_on!(v, ptr.cached() && have_ec, ptr_cached_and_erasure_coded,
                                   "cached, erasure coded ptr")?;
