@@ -167,7 +167,15 @@ impl Fs {
             return self.write_btree_feasible(opts, data_opts, b, trace);
         }
 
-        let data_type = if btree.is_some() { DataType::btree } else { DataType::user };
+        // A cached write - a promote's - may go on a durability=0 device, which
+        // is only in rw_devs[cached], as the allocator allocates it from
+        let data_type = if btree.is_some() {
+            DataType::btree
+        } else if data_opts.write_flags.contains(w::cached) {
+            DataType::cached
+        } else {
+            DataType::user
+        };
         let target = if data_opts.write_flags.contains(w::only_specified_devs) {
             data_opts.target.into()
         } else {
