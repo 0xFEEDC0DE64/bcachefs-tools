@@ -814,7 +814,8 @@ impl BtreeTrans<'_> {
         self.hooks.set(hooks);
         ret?;
 
-        {
+        let d = self.fs_usage_delta.get();
+        if self.accounting.get().u64s() != 0 || d.hidden | d.btree | d.data | d.cached | d.reserved != 0 {
             let mut mark = fs.mark_lock().read();
 
             let hooked = self.accounting.get().iter_mut(t, |keys| keys.with_offsets().try_for_each(|(at, k)| {
