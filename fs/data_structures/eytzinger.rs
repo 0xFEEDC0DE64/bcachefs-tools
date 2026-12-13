@@ -32,6 +32,7 @@
 
 use core::cmp::Ordering;
 use crate::os::kernel::cond_resched;
+use crate::util::alloc::{AllocError, Vec};
 
 /// A one-based eytzinger tree of `size` nodes.
 #[derive(Clone, Copy, Debug)]
@@ -415,6 +416,42 @@ impl Eytzinger0<usize> {
         Self::of(v).insert_last(v, |v, l, r| cmp(&v[l], &v[r]), |v, l, r| v.swap(l, r))
     }
 
+    /// Insert without swapping the new element through every displaced node.
+    /// Reserve first: after moving entries, appending must not fail.
+    pub fn try_insert_by<T>(v: &mut Vec<T>, mut item: T,
+                            mut cmp: impl FnMut(&T, &T) -> Ordering)
+        -> Result<usize, AllocError>
+    {
+        v.reserve(1)?;
+        let old = Self::of(v);
+        let tree = Self::new(v.len() + 1);
+        let rank = tree.to_inorder(v.len());
+        let (mut n, mut dest) = (0, v.len());
+        while n < v.len() {
+            let order = cmp(&v[n], &item);
+            // Equal keys stay on their side of the new leaf.
+            let before = order == Ordering::Less ||
+                (order == Ordering::Equal && old.to_inorder(n) < rank);
+            if !before {
+                dest = old.to_inorder(n);
+            }
+            n = Self::child(n, before as usize);
+        }
+
+        let target = tree.from_inorder(dest);
+        if dest < rank {
+            for r in dest..rank {
+                item = core::mem::replace(&mut v[tree.from_inorder(r)], item);
+            }
+        } else {
+            for r in (rank + 1..=dest).rev() {
+                item = core::mem::replace(&mut v[tree.from_inorder(r)], item);
+            }
+        }
+        v.push(item).expect("reserved insertion slot");
+        Ok(target)
+    }
+
     /// Node @i moved to @v's last slot, the others left in eytzinger order
     /// without it, for the caller to pop: insert_last_by() in reverse.
     pub fn remove_to_last<T>(v: &mut [T], mut i: usize) {
@@ -566,4 +603,55 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn eytzinger0_try_insert() {
+        for n in 0..128 {
+            let tree = Eytzinger0::<usize>::new(n);
+            let mut base = vec![(0u32, 0usize); n];
+            for (rank, i) in tree.iter().enumerate() {
+                base[i] = ((rank / 3) as u32, rank);
+            }
+            for key in 0..n as u32 / 3 + 2 {
+                let mut expected = base.clone();
+                let mut actual = crate::util::alloc::Vec::new();
+                actual.extend_from_slice(&base).unwrap();
+                expected.push((key, n));
+                let at = Eytzinger0::insert_last_by(&mut expected, |a, b| a.0.cmp(&b.0));
+                let mut comparisons = 0;
+                let got = Eytzinger0::try_insert_by(&mut actual, (key, n), |a, b| {
+                    comparisons += 1;
+                    a.0.cmp(&b.0)
+                }).unwrap();
+                assert_eq!(got, at);
+                assert_eq!(&actual[..], &expected[..]);
+                assert!(comparisons <= usize::BITS - n.leading_zeros());
+            }
+        }
+    }
+
+    #[test]
+    fn eytzinger0_try_insert_ownership() {
+        use std::{cell::Cell, rc::Rc};
+        struct Item(u32, usize, Rc<Cell<usize>>);
+        impl Drop for Item {
+            fn drop(&mut self) { self.2.set(self.2.get() + 1); }
+        }
+        let drops = Rc::new(Cell::new(0));
+        let mut actual = crate::util::alloc::Vec::new();
+        let mut expected = Vec::new();
+        for (i, key) in shuffled(2048, 41).into_iter().enumerate() {
+            let key = key % 101;
+            expected.push((key, i));
+            let want = Eytzinger0::insert_last_by(&mut expected, |a, b| a.0.cmp(&b.0));
+            let got = Eytzinger0::try_insert_by(&mut actual, Item(key, i, drops.clone()),
+                                              |a, b| a.0.cmp(&b.0)).unwrap();
+            assert_eq!(want, got);
+            assert!(actual.iter().map(|e| (e.0, e.1)).eq(expected.iter().copied()));
+            assert_eq!(drops.get(), 0);
+        }
+        drop(actual);
+        assert_eq!(drops.get(), 2048);
+    }
+
 }

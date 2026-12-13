@@ -94,9 +94,7 @@ impl Table {
     }
 
     fn insert(&mut self, e: Entry) -> Result<(), AllocError> {
-        self.entries.push(e)?;
-        Eytzinger0::insert_last_by(&mut self.entries, |l, r| l.pos.cmp(&r.pos));
-        Ok(())
+        Eytzinger0::try_insert_by(&mut self.entries, e, |l, r| l.pos.cmp(&r.pos)).map(|_| ())
     }
 
     fn free_gc(&mut self) {
