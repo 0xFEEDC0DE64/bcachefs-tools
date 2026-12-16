@@ -254,16 +254,20 @@ impl BtreeTrans<'_> {
             }
 
             /*
-             * If MM is tight AND we're a meaningful fraction of in-use memory,
-             * reclaim from our own cache instead of asking MM. MM's shrinker
+             * Above our post-replay target, or if MM is tight AND we're a
+             * meaningful fraction of in-use memory, reuse our cache. MM's shrinker
              * callbacks haven't been aggressive enough to keep bcachefs out of
              * OOM under heavy load (TiCPU report).
              */
-            if unlikely(fs.system_memory_usage_high()) {
+            let over_target = bc.over_memory_target();
+            if unlikely(over_target || fs.system_memory_usage_high()) {
                 bc.nr_self_reclaim.fetch_add(1, Relaxed);
-                let live = pcpu_read_locks as usize;
+                let live = if over_target { 0 } else { pcpu_read_locks as usize };
                 if let Some(n) = fs.btree_node_grab(|l| &mut l.live[live].clean, pcpu_read_locks) {
                     break 'got_mem (n, None);
+                }
+                if over_target {
+                    fs.journal.reclaim_kick();
                 }
             }
 

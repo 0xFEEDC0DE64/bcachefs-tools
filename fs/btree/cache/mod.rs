@@ -118,9 +118,10 @@ use crate::debug::trace::events;
 use crate::errcode::{BchError, Errcode};
 use crate::format::{BtreeNodeFirstEntry, BkeyType, Btree};
 use crate::fs::Fs;
+use crate::journal::journal::JournalFlag;
 use crate::locking::{Exclusive, ExclusiveGuard, Locked, Memalloc, Mutex, PF_MEMALLOC_NOIO,
     PF_MEMALLOC_NORECLAIM, PF_MEMALLOC_NOWARN};
-use crate::os::{kernel::{AtomicThreadId, SetOnce}, shrinker::{Shrink, Shrinker}};
+use crate::os::{kernel::{totalram_bytes, AtomicThreadId, SetOnce}, shrinker::{Shrink, Shrinker}};
 use crate::prt;
 use crate::types::CacheAligned;
 use crate::util::alloc::{Box, Global};
@@ -417,10 +418,40 @@ pub fn node_hash_val(b: &BtreeNode) -> u64 {
 pub const BTREE_WRITE_IO_LIMIT: u32 = 64;
 
 impl FsBtreeCache {
+    pub fn memory_target(&self) -> usize {
+        let fs = self.container().container();
+        // A soft node-buffer budget: reclaim and copygc must still make progress.
+        (totalram_bytes() / 4 / fs.opts.btree_node_size.get() as usize)
+            .max(self.lock.nr_reserve.get().saturating_mul(2))
+    }
+
+    pub fn over_memory_target(&self) -> bool {
+        self.container().container().journal.flags.get(JournalFlag::replay_done) &&
+            self.lock.nr_live() + self.lock.nr_freeable.get() > self.memory_target()
+    }
+
+    pub fn dirty_memory_high(&self) -> bool {
+        self.container().container().journal.flags.get(JournalFlag::replay_done) &&
+            self.lock.nr_dirty() > self.memory_target() / 2
+    }
+
+    pub fn excess_clean(&self) -> usize {
+        if !self.container().container().journal.flags.get(JournalFlag::replay_done) {
+            return 0;
+        }
+
+        let clean = self.lock.live_nr[0].nr_clean.get();
+        let live = clean + self.lock.live_nr[0].nr_dirty.get() + self.lock.nr_freeable.get();
+        live.saturating_sub(self.memory_target())
+            .min(clean.saturating_sub(self.lock.nr_reserve.get()))
+    }
+
     pub fn update_throttle(&self) {
         let (live, dirty) = (self.lock.nr_live(), self.lock.nr_dirty());
         let throttle = self.nr_in_flight_inner.load(Relaxed) > BTREE_WRITE_IO_LIMIT as isize ||
-            (live != 0 && dirty > live * 3 / 4);
+            (live != 0 && dirty > live * 3 / 4) ||
+            (self.container().container().journal.flags.get(JournalFlag::replay_done) &&
+                dirty > self.memory_target());
 
         if throttle != self.should_throttle.load(Relaxed) {
             self.should_throttle.store(throttle, Relaxed);
@@ -663,6 +694,7 @@ impl ToText for FsBtreeCache {
         prt_btree_cache_line(out, fs, "freeable:",  self.lock.nr_freeable.get());
         prt_btree_cache_line(out, fs, "dirty:",     live[0].nr_dirty.get() + live[1].nr_dirty.get());
         prt_btree_cache_line(out, fs, "in flight:", self.nr_in_flight.load(Relaxed) as usize);
+        prt_btree_cache_line(out, fs, "memory target:", self.memory_target());
         prt!(out, "cannibalize lock:\t{}\n", if self.alloc_lock.get().is_none() { "not held" } else { "held" });
         out.newline();
 

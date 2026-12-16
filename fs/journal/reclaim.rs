@@ -603,7 +603,8 @@ impl Journal {
              */
             let min_nr = (time_after(jiffies(), self.reclaim_lock.last_flushed.get().wrapping_add(delay)) ||
                           self.flags.get(JournalFlag::med_on_space) ||
-                          btree_cache_dirty * 2 > btree_cache_live) as usize;
+                          btree_cache_dirty * 2 > btree_cache_live ||
+                          bc.dirty_memory_high()) as usize;
 
             let min_key_cache = kc.nr_keys_need_flush().min(128);
 
@@ -981,8 +982,17 @@ fn reclaim_thread(j: &Journal, me: &Daemon) {
 
         ret = j.reclaim_pass(&mut j.reclaim_lock.lock(), false, kicked);
 
+        // Outside reclaim_lock: cache reclaim must not hold up journal reclaim.
+        if ret.is_ok() {
+            let nr = fs.btree.cache.excess_clean().min(256);
+            if nr != 0 {
+                fs.btree.cache.shrink(nr);
+            }
+        }
+
         let now = jiffies();
         let delay = msecs_to_jiffies(fs.opts().journal_reclaim_delay.get());
+        let delay = if fs.btree.cache.excess_clean() != 0 { delay.max(1) } else { delay };
         let mut next = j.reclaim_lock.last_flushed.get().wrapping_add(delay);
 
         if !time_in_range(next, now, now.wrapping_add(delay)) {
@@ -995,15 +1005,15 @@ fn reclaim_thread(j: &Journal, me: &Daemon) {
 }
 
 /*
- * Until it's kicked, or stopped, or next_reclaim - with no timeout while the
- * journal's empty: whatever opens an entry wakes it
+ * Until it's kicked, stopped, or next_reclaim. An empty journal can sleep
+ * indefinitely once there is no excess clean node cache left to trim.
  */
 fn reclaim_sleep(j: &Journal, me: &Daemon, kicks: u32) {
     while !me.should_stop() && !me.kicked_since(kicks) {
         let seen = j.reclaim_events.snapshot();
         let journal_empty = {
             let _j = j.lock.lock();
-            j.pin_range().used() == 0
+            j.pin_range().used() == 0 && j.fs().btree.cache.excess_clean() == 0
         };
         let timeout = j.next_reclaim.get().wrapping_sub(jiffies()) as isize;
 
